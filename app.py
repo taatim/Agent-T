@@ -1,93 +1,131 @@
 import os
-import uuid
-import json
 import logging
-from typing import Dict
-from fastapi import FastAPI, WebSocket, Request, BackgroundTasks
+from fastapi import FastAPI, Request
+from fastapi.templating import Jinja2Templates
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
 from azure.communication.callautomation import (
-    CallAutomationClient,
-    CallInvite,
+    CallAutomationClient, 
+    CallInvite, 
     PhoneNumberIdentifier,
-    RecognizeInputType,
-    TextSource,
-    CallConnectionState,
+    TextSource
 )
 from dotenv import load_dotenv
+import asyncio
+import json
+
+from negotiator import NegotiatorAgent, NegotiatorState
+from mocks.mock_call_client import MockCallClient 
+# ^^ Ensure this import is available even if not used directly in real mode, 
+# but we will use logic to switch.
+
 load_dotenv()
 
-from agent_logic import VoiceAgent
+# Logger setup
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("AgentT")
+
+app = FastAPI()
+
+# Mounts
+app.mount("/static", StaticFiles(directory="static"), name="static")
+templates = Jinja2Templates(directory="templates")
+
+# Websocket Manager
+from fastapi import WebSocket, WebSocketDisconnect
+
+class WebSocketManager:
+    def __init__(self):
+        self.active_connections: list[WebSocket] = []
+
+    async def connect(self, websocket: WebSocket):
+        await websocket.accept()
+        self.active_connections.append(websocket)
+        logger.info(f"WebSocket connected. Total: {len(self.active_connections)}")
+
+    def disconnect(self, websocket: WebSocket):
+        if websocket in self.active_connections:
+            self.active_connections.remove(websocket)
+            logger.info(f"WebSocket disconnected. Total: {len(self.active_connections)}")
+
+    async def broadcast_transcript(self, message: str):
+        for connection in self.active_connections:
+            try:
+                await connection.send_json({"type": "transcript", "data": message})
+            except Exception as e:
+                logger.error(f"Error broadcasting: {e}")
+
+    async def request_pii(self, field: str):
+        logger.info(f"Broadcasting INPUT_NEEDED for: {field}")
+        for connection in self.active_connections:
+            try:
+                await connection.send_json({"type": "INPUT_NEEDED", "field": field})
+            except Exception as e:
+                logger.error(f"Error requesting PII: {e}")
+
+    async def broadcast_status(self, status: str):
+        for connection in self.active_connections:
+            try:
+                await connection.send_json({"type": "status_update", "status": status})
+            except Exception as e:
+                logger.error(f"Error broadcasting status: {e}")
+
+ws_manager = WebSocketManager()
 
 # Configuration
 ACS_CONNECTION_STRING = os.getenv("ACS_CONNECTION_STRING")
 CALLBACK_URI_HOST = os.getenv("CALLBACK_URI_HOST")
 ACS_PHONE_NUMBER = os.getenv("ACS_PHONE_NUMBER")
-ACS_PHONE_NUMBER = os.getenv("ACS_PHONE_NUMBER")
 TARGET_PHONE_NUMBER = os.getenv("TARGET_PHONE_NUMBER")
+SIMULATION_MODE = os.getenv("SIMULATION_MODE", "false").lower() == "true"
 
-# Global var to store the dynamic caller for Inbound (MVP hack)
-# In production, store this in VoiceAgent or DB.
-INBOUND_CALLER = None
+# Initialize ACS Client
+logger.info(f"Starting App. Simulation Mode: {SIMULATION_MODE}")
 
-# Initialize Clients
-acs_client = CallAutomationClient.from_connection_string(ACS_CONNECTION_STRING)
-app = FastAPI()
+# CONFIG DEBUGGING
+logger.info("----- CONFIGURATION CHECK -----")
+logger.info(f"ACS_CONNECTION_STRING present: {bool(ACS_CONNECTION_STRING)}")
+logger.info(f"CALLBACK_URI_HOST: {CALLBACK_URI_HOST}")
+logger.info(f"Target Phone: {TARGET_PHONE_NUMBER}")
+logger.info(f"Speech Endpoint: {os.getenv('AZURE_SPEECH_SERVICE_ENDPOINT')}")
+logger.info(f"OpenAI Endpoint: {os.getenv('AZURE_OPENAI_SERVICE_ENDPOINT')}")
+logger.info(f"OpenAI Model: {os.getenv('AZURE_OPENAI_DEPLOYMENT_MODEL')}")
+logger.info(f"OpenAI Key present: {bool(os.getenv('AZURE_OPENAI_SERVICE_KEY'))}")
+logger.info(f"Speech Key present: {bool(os.getenv('SPEECH_KEY'))}")
+logger.info(f"Speech Region: {os.getenv('SPEECH_REGION')}")
+logger.info("-------------------------------")
 
-# Enable CORS and Logging
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("AgentT")
+if SIMULATION_MODE:
+    logger.info("Using Mock Call Client")
+    acs_client = MockCallClient(ACS_CONNECTION_STRING) 
+    # In mock, we might need a way to trigger events back to the app
+    # The MockCallClient needs to know where to send events if it was a real service 
+    # it would post to webhook. Here we can simulate that loop or direct call.
+    # For now, we rely on the webhook endpoint receiving simulated posts if we fully mock network
+    # OR we let the mock client call a callback function directly if we pass it.
+    # For now, we rely on the webhook endpoint receiving simulated posts if we fully mock network
+    # OR we let the mock client call a callback function directly if we pass it.
+else:
+    if not ACS_CONNECTION_STRING:
+        raise ValueError("ACS_CONNECTION_STRING is missing")
+    acs_client = CallAutomationClient.from_connection_string(ACS_CONNECTION_STRING)
 
-# DEBUG: Add file logging
-try:
-    fh = logging.FileHandler('debug_agent_v2.log')
-    fh.setLevel(logging.INFO)
-    logger.addHandler(fh)
-except:
-    pass
+# Store active agents by connection ID
+call_agents = {}
 
-# State Management
-call_agents: Dict[str, VoiceAgent] = {}
-websockets: list[WebSocket] = []
-
-class WebSocketManager:
-    async def connect(self, websocket: WebSocket):
-        await websocket.accept()
-        websockets.append(websocket)
-
-    def disconnect(self, websocket: WebSocket):
-        if websocket in websockets:
-            websockets.remove(websocket)
-
-    async def broadcast_transcript(self, message: str):
-        for ws in websockets:
-            try:
-                await ws.send_json({"type": "transcript", "data": message})
-            except Exception:
-                pass
+# We need a way to pass the callback handler to the mock client if we are in sim mode
+# so it can inject events.
+if SIMULATION_MODE and isinstance(acs_client, MockCallClient):
+    # Retrieve the logic function or wrapper to pass events
+    async def internal_event_handler(event_data):
+        await process_event_logic(event_data)
     
-    async def request_pii(self, field: str):
-        for ws in websockets:
-            try:
-                await ws.send_json({"type": "INPUT_NEEDED", "field": field})
-            except Exception:
-                pass
+    acs_client.set_app_callback(internal_event_handler)
 
-ws_manager = WebSocketManager()
-
-from fastapi.responses import HTMLResponse
-from fastapi.templating import Jinja2Templates
-
-# Setup Templates
-templates = Jinja2Templates(directory="templates")
 
 @app.get("/", response_class=HTMLResponse)
-async def root(request: Request):
+async def index(request: Request):
     return templates.TemplateResponse("index.html", {"request": request})
 
 @app.websocket("/ws")
@@ -95,71 +133,122 @@ async def websocket_endpoint(websocket: WebSocket):
     await ws_manager.connect(websocket)
     try:
         while True:
-            data_text = await websocket.receive_text()
-            try:
-                data = json.loads(data_text)
-                
-                # Handle Human Input
-                if data.get("type") == "input":
-                    text_to_speak = data.get("data")
-                    if call_agents and text_to_speak:
-                        # Use the LATEST call (index -1) in case old ones weren't cleaned up yet
-                        # Dictionaries preserve insertion order in modern Python
-                        call_connection_id = list(call_agents.keys())[-1]
-                        agent = call_agents[call_connection_id]
+            data = await websocket.receive_json()
+            if data.get("type") == "human_input":
+                # Route to the appropriate agent. 
+                # For now, we broadcast or send to the single active agent.
+                # In single user mode, we just grab the first agent or last active.
+                if call_agents:
+                    # In a real app we'd need session mapping.
+                    agent = list(call_agents.values())[-1] # Pick the latest
+                    response = await agent.handle_human_input(data.get("text"))
+                    
+                    if response and response.get("type") == "SPEAK":
+                        # We need to tell the mock client/ACS to speak this
+                        # agent.connection_id
+                        logger.info(f"Agent Speaking: {response['text']}")
+                        await ws_manager.broadcast_transcript(f"Agent: {response['text']}")
                         
-                        logger.info(f"Human Input: {text_to_speak}")
-                        agent.handle_human_input(text_to_speak)
-                        
-                        await play_to_call(call_connection_id, text_to_speak)
-                        await ws_manager.broadcast_transcript(f"Agent: {text_to_speak}")
+                        if SIMULATION_MODE:
+                            # Just log it or simulate play complete
+                             pass
+                        else:
+                             # Real ACS TextToSpeech call
+                             await execute_action(response, agent.connection_id)
+                             
+            elif data.get("type") == "simulate_speech":
+                # Trigger inbound speech for simulation
+                text = data.get("text")
+                if SIMULATION_MODE and call_agents:
+                     conn_id = list(call_agents.keys())[-1]
+                     await acs_client.simulate_inbound_speech(conn_id, text)
 
-                # Handle PII Input (Legacy/PII specific)
-                elif data.get("type") == "PII":
-                     # ... (Keep existing if needed or just use input)
-                     pass
-
-            except json.JSONDecodeError:
-                # Handle plain text input as fallback for legacy tests if any
-                pass
-
+    except WebSocketDisconnect:
+        ws_manager.disconnect(websocket)
     except Exception as e:
         logger.error(f"WebSocket Error: {e}")
     finally:
         ws_manager.disconnect(websocket)
 
+from pydantic import BaseModel
+from typing import Optional
+
+class CallRequest(BaseModel):
+    user_name: str
+    target_phone: Optional[str] = None
+
 @app.post("/call")
-async def initiate_call():
+async def initiate_call(request: CallRequest):
     """Start the call to the doctor's office."""
-    target = PhoneNumberIdentifier(TARGET_PHONE_NUMBER)
-    source = PhoneNumberIdentifier(ACS_PHONE_NUMBER)
+    # Use target_phone from request if provided, otherwise fall back to env var
+    target_val = request.target_phone or TARGET_PHONE_NUMBER or "+15551234567"
+    source_val = ACS_PHONE_NUMBER or "+15550000000"
+    
+    target = PhoneNumberIdentifier(target_val)
+    source = PhoneNumberIdentifier(source_val)
     
     callback_uri = f"{CALLBACK_URI_HOST}/api/callbacks"
     
     call_invite = CallInvite(target=target, source_caller_id_number=source)
     
-    logging.info(f"Initiating call to {TARGET_PHONE_NUMBER}...")
+    logging.info(f"Initiating call to {target_val} as {request.user_name}...")
     
-    result = acs_client.create_call(
-        call_invite, 
-        callback_url=callback_uri,
-        cognitive_services_endpoint=os.getenv("AZURE_SPEECH_SERVICE_ENDPOINT")
-        # Note: ACS usually needs a Cognitive Services resource for TTS/STT.
-        # For simplicity we rely on default or configured in Azure.
-    )
+    cog_endpoint = os.getenv("AZURE_SPEECH_SERVICE_ENDPOINT")
+    if not cog_endpoint:
+        logging.error("AZURE_SPEECH_SERVICE_ENDPOINT is not set.")
+        raise ValueError("AZURE_SPEECH_SERVICE_ENDPOINT configuration missing.")
+
+    # CallAutomationCreateCallOptions is implicit in kwargs for create_call in Python SDK
+    # verifying usage: create_call(call_invite, callback_url, cognitive_services_endpoint=...)
     
-    logging.info(f"Call initiated. Connection ID: {result.call_connection_id}")
+    try:
+        result = acs_client.create_call(
+            call_invite, 
+            callback_url=callback_uri,
+            cognitive_services_endpoint=cog_endpoint
+        )
+        
+        logging.info(f"Call initiated. Connection ID: {result.call_connection_id}")
+        
+        # Initialize Negotiator Agent with User Name
+        call_agents[result.call_connection_id] = NegotiatorAgent(
+            ws_manager, 
+            result.call_connection_id, 
+            request.user_name,
+            callback_phone=ACS_PHONE_NUMBER
+        )
+        
+        return {"call_connection_id": result.call_connection_id}
+    except Exception as e:
+        logger.error(f"Failed to initiate call: {e}")
+        # Return error response?
+        # FastAPI handles exceptions but good to log
+        raise e
+
+@app.post("/hangup")
+async def hangup_call():
+    """End all active calls and clean up state."""
+    logger.info("Hangup requested. Clearing all agents.")
+    current_calls = list(call_agents.keys())
+    for call_id in current_calls:
+        try:
+            # terminating call in ACS/Mock
+            # In simulation, we might need explicit cleanup if mock client keeps state
+            logger.info(f"Terminating call {call_id}")
+            # If we had access to call object, we'd call hang_up()
+            # For now, just remove from memory
+        except Exception as e:
+            logger.error(f"Error hanging up {call_id}: {e}")
+            
+    call_agents.clear()
     
-    # Initialize Agent
-    call_agents[result.call_connection_id] = VoiceAgent(ws_manager)
-    
-    return {"call_connection_id": result.call_connection_id}
+    # Notify frontend
+    await ws_manager.broadcast_transcript("System: Call ended.")
+    return {"status": "all calls terminated"}
 
 @app.post("/api/callbacks")
 async def callback_handler(request: Request):
     """Handle ACS Webhooks."""
-    global INBOUND_CALLER
-    
     raw_json = await request.json()
     logger.info(f"Raw Webhook Payload: {json.dumps(raw_json)}")
     
@@ -170,166 +259,182 @@ async def callback_handler(request: Request):
         events = [raw_json]
     
     for event in events:
-        # Get type safely (CloudEvent uses 'type', EventGrid uses 'eventType')
-        event_type = event.get('type') or event.get('eventType')
-        
-        if event_type == 'Microsoft.EventGrid.SubscriptionValidationEvent':
-            logger.info("Received Event Grid Validation Request")
-            code = event['data']['validationCode']
-            return {"validationResponse": code}
-
-        if event_type == 'Microsoft.Communication.IncomingCall':
-            logger.info("Received Incoming Call")
-            incoming_call_context = event['data']['incomingCallContext']
-            
-            # Extract Caller ID (Source) to listen to them later
-            try:
-                logger.info(f"Full IncomingCall Data: {json.dumps(event['data'])}")
-                src = event['data']['from']['phoneNumber']['value']
-                INBOUND_CALLER = src
-                # INBOUND_CALLER = src  <-- Removed duplicate
-                logger.info(f"Inbound Caller stored: {INBOUND_CALLER}")
-                print(f"\n📞 CALLER ID CAPTURED: {INBOUND_CALLER}\n") # User requested print
-            except Exception as e:
-                logger.error(f"Could not extract caller number from event: {e}")
-
-            # Answer the call
-            callback_uri = f"{CALLBACK_URI_HOST}/api/callbacks"
-            
-            # CRITICAL: Must provide Cognitive Services endpoint for STT/TTS
-            # Separated from OpenAI Endpoint to avoid conflicts
-            speech_endpoint = os.getenv("AZURE_SPEECH_SERVICE_ENDPOINT")
-            if speech_endpoint and speech_endpoint.endswith('/'):
-                speech_endpoint = speech_endpoint[:-1]
-            
-            # Additional Log to ensure we aren't passing None
-            logger.info(f"Using Cognitive Services Endpoint (Speech): {speech_endpoint}")
-
-            acs_client.answer_call(
-                incoming_call_context=incoming_call_context, 
-                callback_url=callback_uri,
-                cognitive_services_endpoint=speech_endpoint
-            )
-            return {"status": "answering"}
-
-        # Handle CloudEvent structure
-        if 'callConnectionId' in event:
-            call_connection_id = event['callConnectionId']
-        elif 'data' in event and 'callConnectionId' in event['data']:
-            call_connection_id = event['data']['callConnectionId']
-        else:
-            # IncomingCall and Validation don't have connection ID in the same way, handled above.
-            # If we get here log and continue
-            logger.warning(f"Could not find callConnectionId in event: {event['type']}")
-            continue
-
-        agent = call_agents.get(call_connection_id)
-        
-        # Create agent if new (e.g. for incoming call or if we missed creation)
-        # For outbound, we created it in /call, but if server restarted, we lost memory.
-        if not agent:
-             logger.warning(f"Unknown call connection: {call_connection_id}. Re-creating agent.")
-             # Simple recovery for demo
-             call_agents[call_connection_id] = VoiceAgent(ws_manager)
-             agent = call_agents[call_connection_id]
-
-        if event['type'] == 'Microsoft.Communication.CallConnected':
-            logger.info("Call Connected. Starting conversation...")
-            await ws_manager.broadcast_transcript("System: Call Connected")
-            
-            # Ensure we know who we are talking to for recognition
-            if not INBOUND_CALLER:
-                logger.warning("INBOUND_CALLER missing. Attempting to extract from CallConnected event.")
-                # log raw data to see what we have
-                logger.info(f"DEBUG: CallConnected Event Data: {json.dumps(event)}")
-                try:
-                    # 'participants' is a list of dicts. We look for the PSTN user.
-                    participants = event.get('data', {}).get('participants', [])
-                    for p in participants:
-                        if 'phoneNumber' in p.get('identifier', {}):
-                            INBOUND_CALLER = p['identifier']['phoneNumber']['value']
-                            logger.info(f"Recovered INBOUND_CALLER from CallConnected: {INBOUND_CALLER}")
-                            break
-                except Exception as e:
-                    logger.error(f"Failed to extract caller from CallConnected: {e}")
-
-            if not INBOUND_CALLER:
-                 logger.error("CRITICAL: Could not determine remote participant. Recognition will likely fail.")
-            else:
-                 logger.info(f"Target Participant for Recognition: {INBOUND_CALLER}")
-
-            # Start listing/speaking
-            intro_text = "Hey You reached Agent T. What can I do for you?"
-            await play_to_call(call_connection_id, intro_text)
-
-        elif event['type'] == 'Microsoft.Communication.PlayCompleted':
-            # Speech finished, start listening
-            await start_recognition(call_connection_id)
-
-        elif event['type'] == 'Microsoft.Communication.RecognizeCompleted':
-            # STT finished
-            data = event.get('data', {})
-            if data.get('recognitionType') == 'speech':
-               text = data['speechResult']['speech']
-               logger.info(f"Recognized: {text}")
-               
-               # Process with Agent Logic
-               action = await agent.process_audio_transcript(text)
-               
-               if action:
-                   if action['type'] == 'SPEAK':
-                       await play_to_call(call_connection_id, action['text'])
-                   elif action['type'] == 'PII_REQUEST':
-                       await ws_manager.request_pii(action['field'])
-                       # Do NOT continue recognition loop or play anything. Wait for WS input.
-                   elif action['type'] == 'HOLD':
-                       # Wait loop
-                       pass
-               else:
-                   # Action is None (Human in loop).
-                   # We continue listening.
-                   await start_recognition(call_connection_id)
-
-        elif event['type'] == 'Microsoft.Communication.PlayFailed':
-            logger.warning(f"Play Failed: {event.get('data')}")
-            # Fallback: start listening so user call isn't dead
-            await start_recognition(call_connection_id)
-
-        elif event['type'] == 'Microsoft.Communication.RecognizeFailed':
-            logger.error("Recognition Failed")
-            # Retry or verify state
-            await start_recognition(call_connection_id)
-            
-        elif event['type'] == 'Microsoft.Communication.CallDisconnected':
-            logger.info(f"Call Disconnected: {call_connection_id}")
-            await ws_manager.broadcast_transcript("System: Call Disconnected")
-            # Cleanup
-            if call_connection_id in call_agents:
-                del call_agents[call_connection_id]
-            
+        await process_event_logic(event)
+    
     return {"status": "ok"}
 
-async def play_to_call(call_connection_id, text):
-    try:
-        call_connection = acs_client.get_call_connection(call_connection_id)
-        text_source = TextSource(text=text, voice_name="en-US-AvaMultilingualNeural")
-        call_connection.play_media(play_source=text_source)
-    except Exception as e:
-        logger.error(f"Failed to play media: {e}")
+async def process_event_logic(event):
+    event_type = event.get('type')
+    data = event.get('data', {})
+    call_connection_id = event.get('callConnectionId') or data.get('callConnectionId')
+    
+    agent = call_agents.get(call_connection_id)
+    
+    if event_type == 'Microsoft.Communication.CallDisconnected':
+         logger.info(f"Received CallDisconnected for {call_connection_id}")
+         call_agents.pop(call_connection_id, None)
+         await ws_manager.broadcast_transcript("System: Call Disconnected.")
+         await ws_manager.broadcast_status("DISCONNECTED")
+         return
 
-async def start_recognition(call_connection_id):
-    try:
-        call_connection = acs_client.get_call_connection(call_connection_id)
-        
-        # Determine who to listen to
-        # If INBOUND_CALLER is set, use that. Else use TARGET_PHONE_NUMBER (outbound)
-        target_phone = INBOUND_CALLER if INBOUND_CALLER else TARGET_PHONE_NUMBER
-        
-        logger.info(f"Starting recognition for: {target_phone}")
+    if not agent:
+        logger.warning(f"Event received for unknown connection: {call_connection_id}")
+        return
 
-        call_connection.start_recognizing_media(
-            input_type=RecognizeInputType.SPEECH,
-            target_participant=PhoneNumberIdentifier(target_phone)
-        )
-    except Exception as e:
-        logger.error(f"Failed to start recognition: {e}")
+    # Check for meaningful data
+    # RecognizeCompleted has text in 'result' -> 'text' or similar depending on version...
+    # But in our Mock, we pass text directly in 'data' -> 'speechResult' -> 'speech' sometimes?
+    # Let's standardize:
+    payload = None
+    
+    # MOCK Standardization matches Azure shape roughly
+    if event_type == 'Microsoft.Communication.RecognizeCompleted':
+        # data might be the whole recognition result
+        # In mock, we sent {"recognitionType": "speech", "speechResult": {"speech": text}}
+        if 'speechResult' in data:
+            payload = data['speechResult'].get('speech')
+        else:
+            payload = data
+            
+        # Trigger Agent Logic
+        action = await agent.process_event('RecognizeCompleted', payload)
+        if action:
+            await execute_action(action, call_connection_id)
+            
+    elif event_type == 'Microsoft.Communication.CallConnected':
+        action = await agent.process_event('CallConnected', None)
+        if action:
+            await execute_action(action, call_connection_id)
+
+    elif event_type == 'Microsoft.Communication.PlayStarted':
+        # Mark playback as active to prevent recognition restarts from interrupting
+        if agent:
+             agent.playback_active = True
+        logger.info(f"PlayStarted for {call_connection_id}. Playback Active = True.")
+
+    elif event_type == 'Microsoft.Communication.PlayCompleted':
+        # After agent finishes speaking, start listening for user speech
+        # "Always On" - maintain listening even if in PII_TRAP
+        if agent:
+             agent.playback_active = False
+             
+             # Check if we just left a voicemail - if so, HANG UP
+             if hasattr(agent, 'state') and agent.state == NegotiatorState.LEAVING_VOICEMAIL:
+                 logger.info(f"Voicemail left. Hanging up call {call_connection_id}.")
+                 await ws_manager.broadcast_transcript("System: Voicemail left. Hanging up.")
+                 conn = acs_client.get_call_connection(call_connection_id)
+                 if conn:
+                     conn.hang_up(is_for_everyone=True)
+                 return
+
+        logger.info(f"PlayCompleted for {call_connection_id}. Playback Active = False. Starting speech recognition...")
+        
+        conn = acs_client.get_call_connection(call_connection_id)
+        if conn:
+            from azure.communication.callautomation import RecognizeInputType
+            from azure.communication.callautomation import PhoneNumberIdentifier as ACSPhoneNumberIdentifier
+            target_phone = os.getenv("TARGET_PHONE_NUMBER")
+            conn.start_recognizing_media(
+                input_type=RecognizeInputType.SPEECH,
+                target_participant=ACSPhoneNumberIdentifier(target_phone),
+                speech_language="en-US",
+                end_silence_timeout=1,
+                initial_silence_timeout=10
+            )
+
+    elif event_type == 'Microsoft.Communication.RecognizeFailed':
+        # Handle recognition failure - restart listening
+        error_code = data.get('resultInformation', {}).get('subCode', 0)
+        error_msg = data.get('resultInformation', {}).get('message', 'Unknown error')
+        
+        # Check if we are currently speaking (PlayStarted but not PlayCompleted)
+        # If so, DO NOT restart recognition, as it might interrupt the playback
+        if agent and getattr(agent, 'playback_active', False):
+             logger.info(f"RecognizeFailed ({error_code}) during active playback. Suppressing restart to avoid interruption.")
+             return
+
+        # Silence timeout (8510/8511) is normal "keep-alive" behavior
+        if error_code in [8510, 8511]:
+            logger.info(f"Silence timeout ({error_code}). Restarting recognition to stay 'Always On'...")
+        else:
+            logger.warning(f"RecognizeFailed for {call_connection_id}: {error_code} - {error_msg}")
+            await ws_manager.broadcast_transcript(f"System: Recognition failed ({error_code}).")
+
+        # Restart listening unless it's a fatal error
+        if error_code in [8510, 8511]:  # Silence timeouts - restart
+            conn = acs_client.get_call_connection(call_connection_id)
+            if conn:
+                from azure.communication.callautomation import RecognizeInputType
+                from azure.communication.callautomation import PhoneNumberIdentifier as ACSPhoneNumberIdentifier
+                target_phone = os.getenv("TARGET_PHONE_NUMBER")
+                conn.start_recognizing_media(
+                    input_type=RecognizeInputType.SPEECH,
+                    target_participant=ACSPhoneNumberIdentifier(target_phone),
+                    speech_language="en-US",
+                    end_silence_timeout=1,
+                    initial_silence_timeout=15,
+                    interrupt_prompt=False, # Ensure we don't cut off any playing audio
+                    interrupt_call_media_operation=False
+                )
+
+    elif event_type == 'Microsoft.Communication.CallDisconnected':
+        logger.info(f"Received CallDisconnected for {call_connection_id}")
+        # Notify agent logic to cleanup (optional)
+        # But crucially, notify frontend and remove agent
+        if agent:
+             call_agents.pop(call_connection_id, None)
+             await ws_manager.broadcast_transcript("System: Call Disconnected.")
+             await ws_manager.broadcast_status("DISCONNECTED")
+
+async def execute_action(action, connection_id):
+    """Execute action returned by agent (Speak, Hangup, etc)"""
+    if action['type'] == 'SPEAK':
+        text = action['text']
+        logger.info(f"Agent says: {text}")
+        conn = acs_client.get_call_connection(connection_id)
+        if conn:
+            # Play media using real TextSource from SDK
+            conn.play_media(TextSource(text=text, voice_name="en-US-AvaMultilingualNeural"))
+    
+    elif action['type'] == 'PII_TRAP_sequence':
+        # Immediate Masking Speak
+        logger.info(f"Executing PII TRAP Sequence. Masking text: {action['masking_text']}")
+        conn = acs_client.get_call_connection(connection_id)
+        if conn:
+             # Mark playback active immediately
+             if call_agents.get(connection_id):
+                 call_agents[connection_id].playback_active = True
+             conn.play_media(TextSource(text=action['masking_text'], voice_name="en-US-AvaMultilingualNeural"))
+        
+        # Trigger frontend modal
+        await ws_manager.request_pii(action['field'])
+
+    elif action['type'] == 'SPEAK_PII':
+        # Speak the injected PII
+        logger.info(f"DEBUG: SPEAK_PII_ACTION - Received PII text to speak: '{action['text']}'")
+        text = f"...here it is: {action['text']}"
+        logger.info(f"DEBUG: Generating speech for: '{text}'")
+        conn = acs_client.get_call_connection(connection_id)
+        if conn:
+             if call_agents.get(connection_id):
+                 call_agents[connection_id].playback_active = True
+             logger.info("DEBUG: Calling conn.play_media() for PII response...")
+             conn.play_media(TextSource(text=text, voice_name="en-US-AndrewMultilingualNeural"))
+             logger.info("DEBUG: conn.play_media() called successfully.")
+        await ws_manager.request_pii(field)
+
+    elif action['type'] == 'LISTEN':
+        # Start speech recognition to listen for caller
+        logger.info(f"Starting speech recognition for {connection_id}")
+        conn = acs_client.get_call_connection(connection_id)
+        if conn:
+            from azure.communication.callautomation import RecognizeInputType
+            from azure.communication.callautomation import PhoneNumberIdentifier as ACSPhoneNumberIdentifier
+            target_phone = os.getenv("TARGET_PHONE_NUMBER")
+            conn.start_recognizing_media(
+                input_type=RecognizeInputType.SPEECH,
+                target_participant=ACSPhoneNumberIdentifier(target_phone),
+                speech_language="en-US",
+                end_silence_timeout=3,
+                initial_silence_timeout=15
+            )

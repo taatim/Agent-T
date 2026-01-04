@@ -1,18 +1,27 @@
 FROM python:3.11-slim
 
-# Set working directory
+# Install system dependencies
+RUN apt-get update && apt-get install -y \
+    build-essential \
+    libssl-dev \
+    ca-certificates \
+    libasound2 \
+    wget \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 
-# Install dependencies
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Install uv
+RUN pip install uv
 
-# Copy application code
+COPY requirements.txt .
+
+# Use uv for faster install
+# --system installs into the system python environment (no venv needed in container)
+RUN uv pip install --system -r requirements.txt --prerelease=allow
+
 COPY . .
 
-# Expose port (default for FastAPI/Uvicorn)
 EXPOSE 8000
 
-# Run the application
-# Host 0.0.0.0 is required for container networking
 CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]

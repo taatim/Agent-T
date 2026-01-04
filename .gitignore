@@ -10,3 +10,4 @@ debug_agent_v2.log
 test_speech_resource.py
 debug_stt_direct.py
 docs/
+env.real

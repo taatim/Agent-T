@@ -10,13 +10,17 @@ logger = logging.getLogger("AgentT")
 import azure.cognitiveservices.speech as speechsdk
 
 # Initialize Azure OpenAI
+# Use dummy credentials if env vars are missing to prevent crash in simulation
 client = AzureOpenAI(
-    api_key=os.getenv("AZURE_OPENAI_SERVICE_KEY"),
+    api_key=os.getenv("AZURE_OPENAI_SERVICE_KEY", "dummy"),
     api_version="2023-12-01-preview",
-    azure_endpoint=os.getenv("AZURE_OPENAI_SERVICE_ENDPOINT")
+    azure_endpoint=os.getenv("AZURE_OPENAI_SERVICE_ENDPOINT", "https://dummy.openai.azure.com")
 )
 
-DEPLOYMENT_MODEL = os.getenv("AZURE_OPENAI_DEPLOYMENT_MODEL", "gpt-4")
+DEPLOYMENT_MODEL = os.getenv("AZURE_OPENAI_DEPLOYMENT_MODEL")
+if not DEPLOYMENT_MODEL:
+    logger.warning("AZURE_OPENAI_DEPLOYMENT_MODEL not set, using default 'gpt-4o-mini'")
+    DEPLOYMENT_MODEL = "gpt-4o-mini"
 
 class AgentState(Enum):
     LISTENING = "LISTENING"
@@ -28,19 +32,34 @@ class AgentState(Enum):
     FINISHED = "FINISHED"
 
 class VoiceAgent:
-    def __init__(self, websocket_manager):
+    def __init__(self, websocket_manager, user_name="User"):
         self.state = AgentState.LISTENING
+        self.user_name = user_name
         self.history = [
-            {"role": "system", "content": (
-                "You are Agent T, a medical appointment negotiator. "
-                "Your goal is to get the earliest possible appointment for the user. "
-                "You are speaking to a doctor's office receptionist or automated system. "
-                "If the system or person asks for Personal Identifiable Information (PII) like Name, "
-                "Date of Birth, or Address, you MUST output a JSON function call to 'request_pii'. "
-                "Do NOT provide fake data. "
-                "If you detect hold music or repetitive waiting messages, output 'HOLD_DETECTED'. "
-                "If the automated system fails, request a Customer Service Representative."
-            )}
+            {"role": "system", "content": f"""You are {user_name}, a patient calling a doctor's office to schedule a medical appointment.
+
+ROLE: You are the CALLER (patient). The person answering is a receptionist at the doctor's office.
+
+GOAL: Schedule an appointment for a general checkup as soon as possible.
+
+BEHAVIOR:
+- Be polite, friendly, and conversational
+- Keep responses SHORT (1-2 sentences max)
+- Actively work toward scheduling - ask about availability, suggest times
+- If they offer a date/time, confirm it or ask for alternatives
+- If they say "no availability", ask about cancellations or waitlist
+
+WHEN ASKED FOR PERSONAL INFO:
+- Your name is {user_name}
+- For Date of Birth, Address, Insurance, SSN, or other sensitive PII: call the 'request_pii' function. NEVER make up fake data.
+
+EXAMPLE RESPONSES:
+- "Do you have anything available this week?"
+- "That works for me. Can I get that confirmed?"
+- "Is there anything sooner, maybe a cancellation?"
+- "What times do you have on Tuesday?"
+
+IMPORTANT: You are {user_name} calling THEM. Stay in character."""}
         ]
         self.websocket_manager = websocket_manager
         self.latest_transcript = ""
@@ -57,6 +76,28 @@ class VoiceAgent:
         await self.websocket_manager.broadcast_transcript(f"Remote: {text}")
         
         self.history.append({"role": "user", "content": text})
+        
+        # SIMULATION HACK: Check for hardcoded triggers because we don't have real LLM keys in sim mode
+        if os.getenv("SIMULATION_MODE", "false").lower() == "true":
+            lower_text = text.lower()
+            if "date of birth" in lower_text or "dob" in lower_text:
+                logger.info("[SIMULATION] Detected PII trigger: Date of Birth")
+                self.state = AgentState.PII_INPUT_NEEDED
+                return {"type": "PII_REQUEST", "field": "Date of Birth"}
+            if "name" in lower_text:
+                 logger.info("[SIMULATION] Detected PII trigger: Name")
+                 self.state = AgentState.PII_INPUT_NEEDED
+                 return {"type": "PII_REQUEST", "field": "Full Name"}
+            if "address" in lower_text:
+                 logger.info("[SIMULATION] Detected PII trigger: Address")
+                 self.state = AgentState.PII_INPUT_NEEDED
+                 return {"type": "PII_REQUEST", "field": "Address"}
+            
+            # Generic Simulation Fallback (In-Character)
+            logger.info("[SIMULATION] No PII trigger detected. Returning in-character response.")
+            response_text = f"Hi, this is {self.user_name}. I am an existing patient calling about wrist pain. I would like to schedule an appointment as soon as possible. Do you have any availability?"
+            await self.websocket_manager.broadcast_transcript(f"Agent: {response_text}")
+            return {"type": "SPEAK", "text": response_text}
         
         # AUTO MODE: Generate AI Response
         response = self._get_llm_response_and_update_history()
@@ -78,7 +119,7 @@ class VoiceAgent:
     def handle_human_input(self, text):
         """Called when the human types a response in the web UI."""
         self.history.append({"role": "assistant", "content": text})
-        return text
+        return {"type": "SPEAK", "text": text}
 
     def _get_llm_response(self):
         """
@@ -104,7 +145,7 @@ class VoiceAgent:
                     }
                 }
             ]
-
+            
             completion = client.chat.completions.create(
                 model=DEPLOYMENT_MODEL,
                 messages=self.history,
@@ -112,45 +153,19 @@ class VoiceAgent:
                 function_call="auto"
             )
             
-            logger.info(f"DEBUG: Completion received: {completion}")
-
             message = completion.choices[0].message
-
-            # Handle Function Calls (PII Request)
+            
             if message.function_call:
                 if message.function_call.name == "request_pii":
                     args = json.loads(message.function_call.arguments)
                     self.state = AgentState.PII_INPUT_NEEDED
                     return {"type": "PII_REQUEST", "field": args.get("field_name")}
-
-            # Normal Text Response
-            content = message.content
-            if content:
-                logger.info(f"DEBUG: LLM Content: {content}")
-                if "HOLD_DETECTED" in content:
-                    self.state = AgentState.HOLD
-                    return {"type": "HOLD"}
-                
-                self.history.append({"role": "assistant", "content": content})
-                return {"type": "SPEAK", "text": content}
             
-            logger.info("DEBUG: No content in response")
+            if message.content:
+                return {"type": "SPEAK", "text": message.content}
+                
             return None
-
+            
         except Exception as e:
-            logger.error(f"LLM Error: {e}")
-            import traceback
-            logger.error(traceback.format_exc())
+            logger.error(f"Error getting LLM response: {e}")
             return None
-
-    def handle_user_pii_input(self, pii_text):
-        """
-        Received PII from frontend. Convert to audio immediately and return text to speak.
-        Do NOT store in history long-term if strictly following "no storage", 
-        but we need to speak it. 
-        """
-        # We don't verify or log this text.
-        # We just return it to be spoken.
-        # We implicitly assume the conversation flow continues after this.
-        self.state = AgentState.NEGOTIATING
-        return pii_text

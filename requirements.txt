@@ -9,3 +9,6 @@ aiohttp
 requests
 azure-cli>=2.50.0
 pyngrok
+pytest
+pytest-asyncio
+jinja2

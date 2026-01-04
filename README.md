@@ -1,127 +1,128 @@
-# Agent T: Human-in-the-Loop Voice Agent 🤖📞
+# 🤖 Agent T: The Autonomous Negotiation & Operations Voice Agent
 
-![Python](https://img.shields.io/badge/Python-3.10%2B-blue?style=for-the-badge&logo=python&logoColor=white)
-![Azure](https://img.shields.io/badge/Azure-Communication%20Services-0078D4?style=for-the-badge&logo=microsoftazure&logoColor=white)
-![OpenAI](https://img.shields.io/badge/AI-Azure%20OpenAI-412991?style=for-the-badge&logo=openai&logoColor=white)
-![License](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)
+![Agent T Banner](https://img.shields.io/badge/Status-Active_Development-success?style=for-the-badge&logo=github)
+![Python Version](https://img.shields.io/badge/Python-3.10+-blue?style=for-the-badge&logo=python)
+![Azure ACS](https://img.shields.io/badge/Powered%20By-Azure%20ACS-0078D4?style=for-the-badge&logo=microsoftazure)
+![License](https://img.shields.io/badge/License-MIT-yellow?style=for-the-badge)
 
-> **The Ultimate Real-Time AI Voice Assistant with Human Oversight.**
-> *Seamlessly blend AI speed with human empathy.*
+> **"The voice agent that doesn't just talk—it negotiates, protects data, and gets the job done."**
 
-**Agent T** is a state-of-the-art voice agent built with **Python**, **Azure Communication Services (ACS)**, and **Azure AI**. It features a revolutionary **"Human-in-the-Loop" (HITL)** architecture, allowing a human operator to monitor live calls via a real-time web dashboard, read instant transcriptions, and intervene by typing responses that are synthesized into natural speech immediately.
+**Agent T** is a next-generation programmable voice agent designed for high-stakes, varying-latency environments. Built on top of **Azure Communication Services (ACS)** and advanced LLMs, Agent T solves the "awkward pause" problem of traditional voicebots while adding a layer of **security-first PII handling**.
 
-## 🚀 Why Agent T? (Use Cases)
-*   **Customer Support**: AI handles the greeting, human takes over for complex resolution.
-*   **Sales Coaching**: Managers can whisper or take over calls in real-time.
-*   **High-Stakes Dispatch**: Emergency services where AI transcribes but humans verify every word.
-*   **Language Translation**: Real-time speech-to-text-to-speech translation bridge.
+Whether you're booking appointments, negotiating service windows, or handling sensitive customer data, Agent T provides a human-like, interruptible, and intelligent voice interface.
 
-## 🌟 Features
+---
 
-*   **📞 Inbound Call Handling**: Seamlessly accepts phone calls using Azure Communication Services.
-*   **👂 Real-Time Transcription**: Converts caller audio to text instantly using Azure AI Speech ("The Ear").
-*   **🖥️ Operator Dashboard**: A live web interface (WebSocket-powered) for humans to monitor conversations.
-*   **⌨️ Human-in-the-Loop**: Operators can type responses that are synthesized into natural speech ("The Mouth") and played back to the caller.
-*   **🧠 AI Ready**: Integrated with **Azure OpenAI (`gpt-4o-mini`)** for potential automated interactions.
+## 🌟 Key Features
 
-## 🏗️ Architecture
+### 🧠 **Intelligent Conversation State Machine**
+Agent T isn't just a chatbot with a TTS engine. It uses a robust `NegotiatorState` logic to handle complex flows:
+- **Intelligent Listening**: Detects when to speak and when to listen, reducing "talking over" users.
+- **Smart Interruptions**: Fully interruptible at any time ("Always On" listening).
+- **Hold Music Detection**: Patiently waits on hold and resumes immediately when a human returns.
+- **Voicemail Detection**: Automatically leaves a concise, pre-defined message if a machine picks up.
 
-![Agent T Architecture](assets/architecture_diagram.png)
+### 🛡️ **PII Trap™ Security Architecture**
+**Stop sending credit card numbers to LLMs.**
+Agent T introduces the **PII Trap**—a unique architectural pattern that intercepts sensitive data *before* it hits the logic layer.
+- **Latency Masking**: Agent T uses filler phrases ("One moment while I protect that...") to mask the latency of secure processing.
+- **Human-in-the-Loop Injection**: Securely injects sensitive data (like CVV codes or IDs) purely into the audio stream without logging it to the LLM history.
 
-1.  **Caller** dials the Azure Phone Number.
-2.  **ACS** sends an `IncomingCall` webhook to the **Agent T Server**.
-3.  **Server** answers the call and starts the **Azure AI Speech** recognizer.
-4.  **Audio** is transcribed and broadcast via WebSockets to the **Web Dashboard**.
-5.  **Human Operator** reads the text and types a response.
-6.  **Server** uses **Azure TTS** to convert the text to audio and plays it back to the caller.
+### ⚡ **Low-Latency Performance**
+- **Optimized for Azure**: Native integration with ACS for crystal-clear wideband audio.
+- **Async & Event-Driven**: Built on Python `asyncio` and WebSockets for real-time responsiveness.
 
-## 🚀 Setup & Installation
+---
+
+## 🚀 Quick Start
 
 ### Prerequisites
-*   Python 3.10+
-*   Azure Subscription with:
-    *   Communication Services (with a Phone Number).
-    *   Azure AI Speech Resource.
-    *   Azure OpenAI Resource (optional for HITL, required for auto-mode).
-*   [Ngrok](https://ngrok.com/) (for local development tunneling).
+- Python 3.10+
+- An Azure Communication Services resource
+- An Azure OpenAI or OpenAI API Key
+- `ngrok` (for local development/tunneling)
 
-### 1. Clone the Repository
+### Installation
+
+1. **Clone the repository**
+   ```bash
+   git clone https://github.com/yourusername/agentT.git
+   cd agentT
+   ```
+
+2. **Set up environment variables**
+   ```bash
+   cp env.example .env
+   # Edit .env with your Azure & OpenAI credentials
+   ```
+
+3. **Install dependencies**
+   ```bash
+   pip install -r requirements.txt
+   ```
+
+4. **Run the Application**
+   ```bash
+   python app.py
+   ```
+
+5. **Expose via ngrok** (for Azure Callbacks)
+   ```bash
+   ngrok http 8080
+   ```
+
+---
+
+## 🛠️ Architecture Overview
+
+The system is composed of three main actors:
+1. **The Orchestrator (`app.py`)**: A Flask + WebSocket server that manages call life-cycles.
+2. **The Negotiator (`negotiator.py`)**: The complex state machine driving the conversation strategy.
+3. **The Voice Brain (`agent_logic.py`)**: The core LLM processing unit that generates natural responses.
+
+```mermaid
+graph TD
+    A[Public PSTN] -->|Call| B(Azure ACS)
+    B -->|WebHooks| C{Agent T Server}
+    C -->|Events| D[Negotiator State Machine]
+    D -->|Context| E[LLM Brain]
+    D -->|PII Check| F[PII Trap]
+    E -->|Response| B
+    F -->|Secure Audio| B
+```
+
+---
+
+## 🧪 Testing
+
+We include a robust suite of tools to test your agent without burning credits.
+
+**Live Dial Test:**
 ```bash
-git clone https://github.com/taatim/Agent-T.git
-cd Agent-T
+python live_test_dial.py
 ```
+*Initiates a real call to your target number to test the full loop.*
 
-### 2. Install Dependencies
-```bash
-python -m venv .venv
-source .venv/bin/activate  # On Windows: .venv\Scripts\activate
-pip install -r requirements.txt
-```
+---
 
-### 3. Configure Environment
-Create a `.env` file in the root directory (copy `env.example` if available) and fill in your usage:
+## 🤝 Contributing
 
-```ini
-# Azure Communication Services
-ACS_CONNECTION_STRING="your_acs_connection_string"
-ACS_PHONE_NUMBER="+1XXXXXXXXX"
+We welcome contributions! Please check out the [Issues](https://github.com/yourusername/agentT/issues) page.
 
-# Callback URI (Will be auto-updated by run_agent.py if using ngrok)
-CALLBACK_URI_HOST="https://your-ngrok-url.ngrok-free.app"
+1. Fork the Project
+2. Create your Feature Branch (`git checkout -b feature/AmazingFeature`)
+3. Commit your Changes (`git commit -m 'Add some AmazingFeature'`)
+4. Push to the Branch (`git push origin feature/AmazingFeature`)
+5. Open a Pull Request
 
-# Azure OpenAI (The Brain)
-AZURE_OPENAI_SERVICE_KEY="your_openai_key"
-AZURE_OPENAI_SERVICE_ENDPOINT="https://your-resource.openai.azure.com/"
-AZURE_OPENAI_DEPLOYMENT_MODEL="gpt-4o-mini"
+---
 
-# Azure AI Speech (The Ear & Mouth)
-# Use Managed Identity if possible, otherwise keys are handled in code
-AZURE_SPEECH_SERVICE_ENDPOINT="https://your-speech-resource.cognitiveservices.azure.com/"
-```
+## 📄 License
 
-### 4. Run the Agent
-We provide a helper script that automatically starts `ngrok` and the `FastAPI` server:
+Distributed under the MIT License. See `LICENSE` for more information.
 
-```bash
-python run_agent.py
-```
+---
 
-*   **Dashboard**: Open [http://localhost:8000](http://localhost:8000) in your brower.
-*   **Ngrok**: The script will print your public HTTPS URL.
-
-## 🧪 Usage
-
-1.  Start the server.
-2.  Open the **Web Dashboard** (`localhost:8000`).
-3.  Call your **Agent T Phone Number**.
-4.  You will see "Connected" on the dashboard.
-5.  Speak into your phone. Watch the **Transcript** appear.
-6.  Type a reply in the "Response" box and hit **Send**.
-7.  Hear Agent T speak your message back to you!
-
-## 🛡️ Troubleshooting
-
-*   **Silent Agent?** Check the logs for `DeploymentNotFound`. Ensure your `.env` matches your Azure OpenAI model name (e.g., `gpt-4o-mini`).
-*   **No Transcription?** Ensure your Azure Speech Resource is in the correct region and the endpoint is valid.
-*   **Call Drops?** Verify your `ACS_CONNECTION_STRING` and that the Ngrok tunnel is active and updated in the `.env`.
-
-## 📜 License
-[MIT](LICENSE)
-
-
-## 🔮 Future Roadmap: The "Human Agency" Mission
-
-**Why this exists**: The story is personal. I called a patient appointment scheduling system, was connected to an AI agent, and it failed to schedule my 3-week follow-up. Instead, it assumed I was a new patient and gave me an appointment **3 months away**.
-
-**Agent T is the counter-measure.** It is designed to fight "Bad AI" with "Good AI," restoring human agency in a world of automated gatekeepers.
-
-### Backlog
-- [ ] **Outbound Calling**: The ability for Agent T to call *them* and hold the line.
-- [ ] **Appointment Negotiation**: Smart logic to refuse "default" slots and negotiate for the correct time window.
-- [ ] **Privacy-First PII Protection**: When asked for sensitive info (SSN, DoB), the Agent **pauses** and waits for your input. *It never stores this data*, acting only as a secure voice relay.
-- [ ] **"Fight Agent with Agent"**: A mode specifically tuned to navigate IVR trees, bypass basic bots, and reach a human scheduler.
-- [ ] **Transactional Capabilities**: Expand beyond scheduling to handle payments, reservations, and complex multi-turn transactions.
-- [ ] **Creating Human Agency**: Tools that give the user superpowers—like "Escalate to Manager" detection or "Record for Evidence."
-
-## 🏷️ Tags & Keywords
-`Voice Agent`, `Human-in-the-Loop`, `HITL`, `Azure Communication Services`, `Azure OpenAI`, `GPT-4o`, `Real-time AI`, `Speech-to-Text`, `Text-to-Speech`, `Python`, `FastAPI`, `WebSockets`, `Customer Experience`, `Voice AI`, `Conversational AI`, `Telephony`, `Twilio Alternative`, `AI Copilot`.
+<center>
+built with ❤️ by the Agent T Team
+</center>
