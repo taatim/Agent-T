@@ -40,7 +40,7 @@ Agent T introduces the **PII Trap**—a unique architectural pattern that interc
 - Python 3.10+
 - An Azure Communication Services resource
 - An Azure OpenAI or OpenAI API Key
-- `ngrok` (for local development/tunneling)
+- `cloudflared` or `ngrok` (for tunneling to receive Azure callbacks)
 
 ### Installation
 
@@ -63,12 +63,24 @@ Agent T introduces the **PII Trap**—a unique architectural pattern that interc
 
 4. **Run the Application**
    ```bash
-   python app.py
+   ./run_app_docker.sh
    ```
 
-5. **Expose via ngrok** (for Azure Callbacks)
+5. **Start Tunnel** (for Azure Callbacks)
+   
+   **Option A: Cloudflare Tunnel (Free, Recommended)**
    ```bash
-   ngrok http 8080
+   # Install cloudflared
+   brew install cloudflare/cloudflare/cloudflared  # macOS
+   
+   # Start tunnel
+   ./start_tunnel.sh
+   ```
+   Copy the generated URL and update `CALLBACK_URI_HOST` in your `.env`.
+
+   **Option B: ngrok**
+   ```bash
+   ngrok http 8000
    ```
 
 ---

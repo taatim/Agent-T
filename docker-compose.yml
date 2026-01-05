@@ -1,0 +1,26 @@
+version: '3.8'
+
+services:
+  # Main Agent T Application
+  app:
+    build: .
+    container_name: agent-t-app
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    restart: unless-stopped
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:8000/" ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+  # Cloudflare Tunnel Sidecar (Optional)
+  # Uncomment to use cloudflared instead of ngrok
+  # tunnel:
+  #   image: cloudflare/cloudflared:latest
+  #   container_name: agent-t-tunnel
+  #   command: tunnel --no-autoupdate --url http://app:8000
+  #   depends_on:
+  #     - app
+  #   restart: unless-stopped
