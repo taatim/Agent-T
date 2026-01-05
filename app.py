@@ -1,4 +1,10 @@
 import os
+from dotenv import load_dotenv
+
+# Load env vars BEFORE importing any other local modules (like agent_logic)
+# because they might init clients at import time using os.getenv
+load_dotenv(override=True)
+
 import logging
 from fastapi import FastAPI, Request
 from fastapi.templating import Jinja2Templates
@@ -11,7 +17,6 @@ from azure.communication.callautomation import (
     PhoneNumberIdentifier,
     TextSource
 )
-from dotenv import load_dotenv
 import asyncio
 import json
 
@@ -19,8 +24,6 @@ from negotiator import NegotiatorAgent, NegotiatorState
 from mocks.mock_call_client import MockCallClient 
 # ^^ Ensure this import is available even if not used directly in real mode, 
 # but we will use logic to switch.
-
-load_dotenv()
 
 
 # Logger setup
@@ -176,13 +179,13 @@ from typing import Optional
 
 class CallRequest(BaseModel):
     user_name: str
-    target_phone: Optional[str] = None
+    target_phone: str  # Required - always from user input
 
 @app.post("/call")
 async def initiate_call(request: CallRequest):
     """Start the call to the doctor's office."""
-    # Use target_phone from request if provided, otherwise fall back to env var
-    target_val = request.target_phone or TARGET_PHONE_NUMBER or "+15551234567"
+    # Always use target_phone from user input
+    target_val = request.target_phone
     source_val = ACS_PHONE_NUMBER or "+15550000000"
     
     target = PhoneNumberIdentifier(target_val)
@@ -211,12 +214,13 @@ async def initiate_call(request: CallRequest):
         
         logging.info(f"Call initiated. Connection ID: {result.call_connection_id}")
         
-        # Initialize Negotiator Agent with User Name
+        # Initialize Negotiator Agent with User Name and Target Phone
         call_agents[result.call_connection_id] = NegotiatorAgent(
             ws_manager, 
             result.call_connection_id, 
             request.user_name,
-            callback_phone=ACS_PHONE_NUMBER
+            callback_phone=ACS_PHONE_NUMBER,
+            target_phone=target_val
         )
         
         return {"call_connection_id": result.call_connection_id}
@@ -331,17 +335,31 @@ async def process_event_logic(event):
         logger.info(f"PlayCompleted for {call_connection_id}. Playback Active = False. Starting speech recognition...")
         
         conn = acs_client.get_call_connection(call_connection_id)
-        if conn:
+        if conn and agent:
             from azure.communication.callautomation import RecognizeInputType
             from azure.communication.callautomation import PhoneNumberIdentifier as ACSPhoneNumberIdentifier
-            target_phone = os.getenv("TARGET_PHONE_NUMBER")
-            conn.start_recognizing_media(
-                input_type=RecognizeInputType.SPEECH,
-                target_participant=ACSPhoneNumberIdentifier(target_phone),
-                speech_language="en-US",
-                end_silence_timeout=1,
-                initial_silence_timeout=10
-            )
+            target_phone = agent.target_phone
+            try:
+                conn.start_recognizing_media(
+                    input_type=RecognizeInputType.SPEECH,
+                    target_participant=ACSPhoneNumberIdentifier(target_phone),
+                    speech_language="en-US",
+                    end_silence_timeout=1,
+                    initial_silence_timeout=10
+                )
+            except Exception as e:
+                error_msg = str(e)
+                logger.error(f"Failed to start recognition: {error_msg}")
+                if "8522" in error_msg or "Participant not found" in error_msg:
+                    await ws_manager.broadcast_transcript(f"System: Error - Participant not found. The phone number {target_phone} may be invalid or not connected.")
+                else:
+                    await ws_manager.broadcast_transcript(f"System: Error starting speech recognition - {error_msg}")
+                # Hang up the call
+                try:
+                    conn.hang_up(is_for_everyone=True)
+                except:
+                    pass
+                await ws_manager.broadcast_status("DISCONNECTED")
 
     elif event_type == 'Microsoft.Communication.RecognizeFailed':
         # Handle recognition failure - restart listening
@@ -367,7 +385,7 @@ async def process_event_logic(event):
             if conn:
                 from azure.communication.callautomation import RecognizeInputType
                 from azure.communication.callautomation import PhoneNumberIdentifier as ACSPhoneNumberIdentifier
-                target_phone = os.getenv("TARGET_PHONE_NUMBER")
+                target_phone = agent.target_phone
                 conn.start_recognizing_media(
                     input_type=RecognizeInputType.SPEECH,
                     target_participant=ACSPhoneNumberIdentifier(target_phone),
@@ -396,6 +414,16 @@ async def execute_action(action, connection_id):
         if conn:
             # Play media using real TextSource from SDK
             conn.play_media(TextSource(text=text, voice_name="en-US-AvaMultilingualNeural"))
+    
+    elif action['type'] == 'SPEAK_WITH_FILLER':
+        # Play filler + main response together to sound more natural
+        filler = action.get('filler', 'Umm...')
+        text = action['text']
+        full_text = f"{filler} {text}"
+        logger.info(f"Agent says (with filler): {full_text}")
+        conn = acs_client.get_call_connection(connection_id)
+        if conn:
+            conn.play_media(TextSource(text=full_text, voice_name="en-US-AvaMultilingualNeural"))
     
     elif action['type'] == 'PII_TRAP_sequence':
         # Immediate Masking Speak
@@ -428,14 +456,15 @@ async def execute_action(action, connection_id):
         # Start speech recognition to listen for caller
         logger.info(f"Starting speech recognition for {connection_id}")
         conn = acs_client.get_call_connection(connection_id)
-        if conn:
+        agent = call_agents.get(connection_id)
+        if conn and agent:
             from azure.communication.callautomation import RecognizeInputType
             from azure.communication.callautomation import PhoneNumberIdentifier as ACSPhoneNumberIdentifier
-            target_phone = os.getenv("TARGET_PHONE_NUMBER")
+            target_phone = agent.target_phone
             conn.start_recognizing_media(
                 input_type=RecognizeInputType.SPEECH,
                 target_participant=ACSPhoneNumberIdentifier(target_phone),
                 speech_language="en-US",
-                end_silence_timeout=3,
+                end_silence_timeout=1.5,
                 initial_silence_timeout=15
             )

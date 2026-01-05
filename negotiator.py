@@ -18,11 +18,12 @@ class NegotiatorState(Enum):
     FINISHED = "FINISHED"
 
 class NegotiatorAgent:
-    def __init__(self, ws_manager, connection_id, user_name="User", callback_phone=None):
+    def __init__(self, ws_manager, connection_id, user_name="User", callback_phone=None, target_phone=None):
         self.state = NegotiatorState.CONNECTION
         self.ws_manager = ws_manager
         self.connection_id = connection_id
         self.callback_phone = callback_phone or "+15551234567"
+        self.target_phone = target_phone  # Store the actual dialed number for recognition
         # Reuse existing VoiceAgent for LLM handling and history
         self.voice_agent = VoiceAgent(ws_manager, user_name)
         self.temp_user_input = None
@@ -117,7 +118,12 @@ class NegotiatorAgent:
                         }
                     
                     elif response.get('type') == 'SPEAK':
-                        return response
+                        # Add filler word to mask LLM latency
+                        return {
+                            "type": "SPEAK_WITH_FILLER",
+                            "filler": "Umm...",
+                            "text": response['text']
+                        }
             
             elif self.state == NegotiatorState.PII_TRAP:
                 # Ignore audio while waiting for human input
